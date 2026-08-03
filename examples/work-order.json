@@ -1,0 +1,30 @@
+{
+  "date": "2026-08-05",
+  "batch": 1,
+  "menu_name": "Nasi Ayam Kecap, Tempe, Tumis Wortel, Pisang",
+  "menu_description": "Nasi + ayam kecap + tempe + tumis wortel + pisang",
+  "portions": [
+    {
+      "category": "porsi_kecil",
+      "total": 800,
+      "nutrition": {
+        "energy": 450,
+        "protein": 18,
+        "fat": 14,
+        "carbohydrate": 62,
+        "fiber": 6
+      }
+    },
+    {
+      "category": "porsi_besar",
+      "total": 1200,
+      "nutrition": {
+        "energy": 650,
+        "protein": 25,
+        "fat": 20,
+        "carbohydrate": 88,
+        "fiber": 8
+      }
+    }
+  ]
+}
