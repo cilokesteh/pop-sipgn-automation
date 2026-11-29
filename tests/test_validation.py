@@ -2,8 +2,17 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
-from pop_sipgn_input import _format_value, _origin, _total_patterns, load_work_order
+from pop_sipgn_input import (
+    _format_value,
+    _is_relevant_mutation_url,
+    _resolve_executable_path,
+    _total_patterns,
+    load_work_order,
+    main,
+)
 
 
 class WorkOrderTests(unittest.TestCase):
@@ -192,15 +201,38 @@ class TotalPatternTests(unittest.TestCase):
         self.assertFalse(self.matches(200, "1200 porsi"))
 
 
-class OriginTests(unittest.TestCase):
-    def test_extracts_the_origin_from_an_absolute_url(self):
-        self.assertEqual(
-            _origin("https://pop-sipgn.bgn.go.id/cooking/new"),
-            "https://pop-sipgn.bgn.go.id",
-        )
+class HelpersTests(unittest.TestCase):
+    def test_mutation_url_filter_ignores_analytics_and_other_domains(self):
+        page_url = "https://pop-sipgn.bgn.go.id/cooking/new"
+        self.assertTrue(_is_relevant_mutation_url("https://pop-sipgn.bgn.go.id/api/wo", page_url))
+        self.assertTrue(_is_relevant_mutation_url("https://api.bgn.go.id/v1/cooking", page_url))
+        self.assertFalse(_is_relevant_mutation_url("https://pop-sipgn.bgn.go.id/cdn-cgi/rum", page_url))
+        self.assertFalse(_is_relevant_mutation_url("https://www.google-analytics.com/g/collect", page_url))
+        self.assertFalse(_is_relevant_mutation_url("https://other.go.id/api/wo", page_url))
 
-    def test_relative_url_has_no_origin(self):
-        self.assertEqual(_origin("/cooking/new"), "")
+    def test_login_does_not_require_data_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_data = Path(tmp) / "missing.json"
+            profile_dir = Path(tmp) / "profile"
+            with patch("pop_sipgn_input.login") as mocked_login:
+                code = main(["--login", "--data", str(missing_data), "--profile", str(profile_dir)])
+            self.assertEqual(code, 0)
+            mocked_login.assert_called_once_with(profile_dir, executable_path=None)
+
+    def test_resolve_executable_path_checks_explicit_and_cache_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            missing = root / "nope"
+            pw = SimpleNamespace(chromium=SimpleNamespace(executable_path=str(missing)))
+            with self.assertRaisesRegex(ValueError, "Browser executable not found"):
+                _resolve_executable_path(pw, missing)
+
+            cache = root / ".cache" / "ms-playwright" / "chromium-1248" / "chrome-linux64"
+            cache.mkdir(parents=True)
+            chrome = cache / "chrome"
+            chrome.write_text("", encoding="utf-8")
+            with patch("pop_sipgn_input.Path.home", return_value=root):
+                self.assertEqual(_resolve_executable_path(pw), str(chrome))
 
 
 if __name__ == "__main__":

@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from playwright.sync_api import (
     Error as PlaywrightError,
@@ -66,6 +67,10 @@ CATEGORY_TRIGGER = re.compile(
 )
 
 MUTATION_METHODS = frozenset({"POST", "PUT", "PATCH"})
+IGNORED_MUTATION_URL = re.compile(
+    r"google-analytics|googletagmanager|analytics\.google|sentry\.io|clarity\.ms|hotjar|/cdn-cgi/rum|/telemetry|/metrics",
+    re.I,
+)
 ERROR_NODES = (
     "[role=alert], [aria-live=assertive], [data-error], "
     ".text-red-500, .text-red-600, .text-red-700, .text-danger, .text-error, .bg-red-50"
@@ -83,7 +88,6 @@ TOTAL_SETTLE_MS = 5_000
 SUBMIT_GRACE_MS = 1_500
 # The form may round a value it accepts, so compare with a small tolerance.
 VALUE_TOLERANCE = 0.01
-ORIGIN_PATTERN = re.compile(r"^(https?://[^/]+)")
 
 
 @dataclass(frozen=True)
@@ -519,9 +523,44 @@ def _detect_form_errors(page: Page) -> list[str]:
     return found
 
 
-def _origin(url: str) -> str:
-    match = ORIGIN_PATTERN.match(url)
-    return match.group(1) if match else ""
+def _is_relevant_mutation_url(response_url: str, page_url: str) -> bool:
+    if IGNORED_MUTATION_URL.search(response_url):
+        return False
+    resp_host = (urlparse(response_url).hostname or "").lower()
+    page_host = (urlparse(page_url).hostname or "").lower()
+    if not resp_host or not page_host:
+        return True
+    if resp_host == page_host:
+        return True
+    resp_parts = resp_host.split(".")
+    page_parts = page_host.split(".")
+    # Indonesian public second-level domains (e.g. bgn.go.id) require 3 labels.
+    min_labels = 3 if len(page_parts) >= 3 and page_parts[-2] in {"go", "co", "ac", "or", "web", "sch", "mil"} else 2
+    return len(resp_parts) >= min_labels and len(page_parts) >= min_labels and resp_parts[-min_labels:] == page_parts[-min_labels:]
+
+
+def _resolve_executable_path(playwright: Any, explicit: Path | None = None) -> str | None:
+    if explicit is not None:
+        if not explicit.is_file():
+            raise ValueError(f"Browser executable not found: {explicit}")
+        return str(explicit)
+    default_path = Path(playwright.chromium.executable_path)
+    if default_path.exists():
+        return None
+    cache_root = Path.home() / ".cache" / "ms-playwright"
+    if cache_root.is_dir():
+        candidates: list[tuple[int, Path]] = []
+        for entry in cache_root.glob("chromium-*"):
+            match = re.fullmatch(r"chromium-(\d+)", entry.name)
+            rev = int(match.group(1)) if match else 0
+            for rel in ("chrome-linux64/chrome", "chrome-linux/chrome"):
+                binary = entry / rel
+                if binary.is_file():
+                    candidates.append((rev, binary))
+        if candidates:
+            candidates.sort(key=lambda item: item[0], reverse=True)
+            return str(candidates[0][1])
+    return None
 
 
 def submit_form(
@@ -530,21 +569,20 @@ def submit_form(
     """Click Save and return once the server or the page confirms it.
 
     Returns (final URL, HTTP status or None, evidence). Raises unless there is
-    real evidence that the save was accepted: a same-origin POST/PUT/PATCH
-    response without an error status, or a navigation away from the create page.
+    real evidence that the save was accepted: a relevant POST/PUT/PATCH response
+    without an error status, or a navigation away from the create page.
     """
     button = _save_button(page)
     url_before = page.url
-    origin = _origin(url_before)
     responses: list[tuple[int, str]] = []
 
     def record(response: Any) -> None:
         try:
-            if response.request.method.upper() not in MUTATION_METHODS:
-                return
-            if origin and not response.url.startswith(origin):
-                return
-            responses.append((response.status, response.url))
+            if (
+                response.request.method.upper() in MUTATION_METHODS
+                and _is_relevant_mutation_url(response.url, url_before)
+            ):
+                responses.append((response.status, response.url))
         except PlaywrightError:
             pass
 
@@ -582,19 +620,24 @@ def submit_form(
         errors = _detect_form_errors(page)
         detail = f" The form reported: {' | '.join(errors)}" if errors else ""
         raise RuntimeError(
-            "Save could not be confirmed: no same-origin response and no navigation within "
+            "Save could not be confirmed: no relevant response and no navigation within "
             f"{timeout_ms // 1000}s.{detail} Check the browser, then retry with --submit."
         )
     finally:
         page.remove_listener("response", record)
 
 
-def login(profile_dir: Path) -> None:
+def login(profile_dir: Path, executable_path: Path | None = None) -> None:
     profile_dir.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as playwright:
-        context = playwright.chromium.launch_persistent_context(
-            str(profile_dir), headless=False, viewport={"width": 1280, "height": 900}
-        )
+        resolved = _resolve_executable_path(playwright, executable_path)
+        launch_kwargs: dict[str, Any] = {
+            "headless": False,
+            "viewport": {"width": 1280, "height": 900},
+        }
+        if resolved:
+            launch_kwargs["executable_path"] = resolved
+        context = playwright.chromium.launch_persistent_context(str(profile_dir), **launch_kwargs)
         try:
             page = context.pages[0] if context.pages else context.new_page()
             page.goto(APP_URL, wait_until="domcontentloaded", timeout=60_000)
@@ -611,6 +654,10 @@ def login(profile_dir: Path) -> None:
 
 
 def run(args: argparse.Namespace) -> None:
+    if args.login:
+        login(args.profile, executable_path=args.executable_path)
+        return
+
     order = load_work_order(args.data)
     print(json.dumps(_summary(order), indent=2, ensure_ascii=False))
     if args.validate_only:
@@ -618,14 +665,15 @@ def run(args: argparse.Namespace) -> None:
         return
 
     args.profile.mkdir(parents=True, exist_ok=True)
-    if args.login:
-        login(args.profile)
-        return
-
     with sync_playwright() as playwright:
-        context = playwright.chromium.launch_persistent_context(
-            str(args.profile), headless=args.headless, viewport={"width": 1280, "height": 900}
-        )
+        resolved = _resolve_executable_path(playwright, args.executable_path)
+        launch_kwargs: dict[str, Any] = {
+            "headless": args.headless,
+            "viewport": {"width": 1280, "height": 900},
+        }
+        if resolved:
+            launch_kwargs["executable_path"] = resolved
+        context = playwright.chromium.launch_persistent_context(str(args.profile), **launch_kwargs)
         page = context.pages[0] if context.pages else context.new_page()
         try:
             fill_form(page, order)
@@ -662,6 +710,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--data", type=Path, default=Path("examples/work-order.json"))
     parser.add_argument("--profile", type=Path, default=Path.home() / ".pop-sipgn-profile")
     parser.add_argument("--screenshot", type=Path, default=Path("artifacts/preview.png"))
+    parser.add_argument("--executable-path", type=Path, default=None, help="Optional Chromium binary path")
     parser.add_argument("--login", action="store_true", help="Open a browser for manual SSO login")
     parser.add_argument("--submit", action="store_true", help="Click Save after validation")
     parser.add_argument("--headless", action="store_true")

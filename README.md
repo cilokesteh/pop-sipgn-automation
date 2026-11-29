@@ -24,6 +24,10 @@ python3 -m venv .venv
 .venv/bin/playwright install chromium
 ```
 
+If Playwright cannot find its bundled Chromium but a cached build exists under
+`~/.cache/ms-playwright`, the script uses that build; pass `--executable-path` to point it
+at a specific binary instead.
+
 ## Usage
 
 Validate the input file without opening a browser:
@@ -51,12 +55,13 @@ After reviewing the data, explicitly submit it:
 ```
 
 `--submit` only reports success when there is evidence that the save was accepted: a
-same-origin POST/PUT/PATCH response without an error status, or a navigation away from the
-create page. The response URL is printed as the evidence, so the operator can see what the
-server accepted. Validation messages are only read after a 1.5 s grace period, so a slow
-request is not mistaken for a rejection. If there is no evidence within 30 seconds, or the
-form reports a problem, the script exits with code 1 instead of claiming success. A
-screenshot is kept at `artifacts/preview-submitted.png` once a save was accepted.
+POST/PUT/PATCH response from the same site (analytics and third-party hosts are ignored)
+without an error status, or a navigation away from the create page. The response URL is
+printed as the evidence, so the operator can see what the server accepted. Validation
+messages are only read after a 1.5 s grace period, so a slow request is not mistaken for a
+rejection. If there is no evidence within 30 seconds, or the form reports a problem, the
+script exits with code 1 instead of claiming success. A screenshot is kept at
+`artifacts/preview-submitted.png` once a save was accepted.
 
 Exit code `0` means the script completed; exit code `1` means it stopped with an
 `ERROR:` line explaining what to fix.
