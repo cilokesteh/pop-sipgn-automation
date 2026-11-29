@@ -27,6 +27,7 @@ from playwright.sync_api import (
 )
 
 APP_URL = "https://pop-sipgn.bgn.go.id/cooking/new"
+DEFAULT_DATA_PATH = Path(__file__).resolve().parent / "examples" / "work-order.json"
 CATEGORY_LABELS = {
     "balita": "Balita",
     "porsi_kecil": "Porsi Kecil",
@@ -289,6 +290,31 @@ def _fill_by_label(page: Page, label: str, value: str) -> None:
         raise RuntimeError(f"{label} holds {actual!r} but {value.strip()!r} was expected")
 
 
+def _pick_visible_option(page: Page, name: re.Pattern[str], exclude_inside_cards: bool = False) -> Any | None:
+    option = page.get_by_role("option", name=name)
+    if option.count():
+        return option.first
+    popover = page.locator(
+        '[role="listbox"], [role="menu"], [data-radix-popper-content-wrapper], [data-state="open"]'
+    )
+    if popover.count():
+        scoped = popover.last.get_by_text(name)
+        if scoped.count():
+            return scoped.first
+    candidates = page.get_by_text(name)
+    for index in range(candidates.count() - 1, -1, -1):
+        node = candidates.nth(index)
+        try:
+            if not node.is_visible():
+                continue
+        except PlaywrightError:
+            continue
+        if exclude_inside_cards and _inside_portion_card(node):
+            continue
+        return node
+    return None
+
+
 def _set_batch(page: Page, batch: int) -> None:
     field = page.get_by_label(re.compile(r"^\s*batch", re.I))
     if field.count():
@@ -315,10 +341,8 @@ def _set_batch(page: Page, batch: int) -> None:
         raise RuntimeError("Batch field not found")
     trigger.click()
     name = re.compile(rf"^\s*(?:batch\s*)?0*{batch}\s*$", re.I)
-    option = page.get_by_role("option", name=name).first
-    if not option.count():
-        option = page.get_by_text(name).last
-    if not option.count():
+    option = _pick_visible_option(page, name)
+    if option is None:
         raise RuntimeError(f"Batch {batch} is not available in the Batch selector")
     option.click()
 
@@ -345,12 +369,14 @@ def _choose_category(page: Page, card: Any, label: str) -> None:
     trigger.click()
 
     name = re.compile(rf"^\s*{re.escape(label)}\s*$", re.I)
-    option = page.get_by_role("option", name=name).first
-    if not option.count():
-        option = page.get_by_text(name).last
-    if not option.count():
+    option = _pick_visible_option(page, name, exclude_inside_cards=True)
+    if option is None:
         raise RuntimeError(f"Category option not found: {label}")
     option.click()
+    try:
+        card.get_by_text(name).first.wait_for(state="visible", timeout=2000)
+    except PlaywrightTimeoutError as exc:
+        raise RuntimeError(f"Category selection did not apply: {label}") from exc
 
 
 def _portion_scope(page: Page) -> Any:
@@ -649,6 +675,10 @@ def login(profile_dir: Path, executable_path: Path | None = None) -> None:
             if "/auth/" in page.url:
                 raise RuntimeError("Login is not complete")
             print(f"Session stored in {profile_dir}")
+        except PlaywrightTimeoutError as exc:
+            raise RuntimeError(f"POP SIPGN login page timed out: {exc}") from exc
+        except PlaywrightError as exc:
+            raise RuntimeError(f"POP SIPGN login failed: {exc}") from exc
         finally:
             context.close()
 
@@ -707,7 +737,7 @@ def run(args: argparse.Namespace) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--data", type=Path, default=Path("examples/work-order.json"))
+    parser.add_argument("--data", type=Path, default=DEFAULT_DATA_PATH)
     parser.add_argument("--profile", type=Path, default=Path.home() / ".pop-sipgn-profile")
     parser.add_argument("--screenshot", type=Path, default=Path("artifacts/preview.png"))
     parser.add_argument("--executable-path", type=Path, default=None, help="Optional Chromium binary path")
