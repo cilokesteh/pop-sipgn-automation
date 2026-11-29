@@ -10,9 +10,10 @@ The script deliberately defaults to **preview mode**: it fills and validates the
 - Input validation before opening the browser
 - Supports Balita, Porsi Kecil, Porsi Besar, Ibu Hamil, and Ibu Menyusui
 - Fills portion totals and nutritional composition
+- Reads every field back after filling and fails when the form changed the value
 - Checks the total portions rendered by the form
 - Preview screenshot before submission
-- Explicit opt-in final submission
+- Explicit opt-in final submission, confirmed from the server response
 - No passwords, tokens, or cookies stored in this repository
 
 ## Installation
@@ -48,6 +49,26 @@ After reviewing the data, explicitly submit it:
 ```bash
 .venv/bin/python pop_sipgn_input.py --data examples/work-order.json --submit
 ```
+
+`--submit` only reports success when there is evidence that the save was accepted: a
+POST/PUT/PATCH response without an error status, or a navigation away from the create
+page. If neither happens within 30 seconds, or the form shows a validation message, the
+script exits with code 1 instead of claiming success, and keeps a screenshot at
+`artifacts/preview-submitted.png` once a save was accepted.
+
+Exit code `0` means the script completed; exit code `1` means it stopped with an
+`ERROR:` line explaining what to fix.
+
+## Tests
+
+The input validator and the form-total matcher need no browser:
+
+```bash
+.venv/bin/python -m unittest discover -v
+```
+
+Form filling and submission are not covered by tests, because they require an
+authorized SIPGN session.
 
 ## Input schema
 
@@ -90,4 +111,7 @@ Allowed categories:
 
 ## Current status
 
-The JSON validator and dry-run path are tested. Live form execution requires an authorized SIPGN account with the appropriate POP role. Because the government application can change its markup, selectors may require maintenance after UI updates.
+The JSON validator and the form-total matcher are covered by tests. Live form execution
+requires an authorized SIPGN account with the appropriate POP role. Because the government
+application can change its markup, selectors may require maintenance after UI updates; when
+that happens the script stops with an explicit message instead of filling the wrong field.
