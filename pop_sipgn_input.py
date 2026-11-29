@@ -75,8 +75,15 @@ ERROR_TEXT = re.compile(r"gagal|kesalahan|tidak valid|invalid|wajib|error", re.I
 SAVE_TIMEOUT_MS = 30_000
 LOAD_TIMEOUT_MS = 30_000
 POLL_INTERVAL_MS = 250
+# The form may reformat a value or recompute a total a moment after the fill,
+# so reads are retried instead of failing on the first look.
+VALUE_SETTLE_MS = 3_000
+TOTAL_SETTLE_MS = 5_000
+# Give the save request time to leave before trusting what the page shows.
+SUBMIT_GRACE_MS = 1_500
 # The form may round a value it accepts, so compare with a small tolerance.
 VALUE_TOLERANCE = 0.01
+ORIGIN_PATTERN = re.compile(r"^(https?://[^/]+)")
 
 
 @dataclass(frozen=True)
@@ -387,17 +394,28 @@ def _ensure_cards(page: Page, needed: int) -> list[Any]:
     return cards
 
 
-def _verify_number(field: Any, expected: float, name: str) -> None:
-    actual = field.input_value().strip()
+def _verify_number(page: Page, field: Any, expected: float, name: str) -> None:
+    """Wait briefly for a value to stick: the form may reformat it after a tick."""
+    deadline = time.monotonic() + VALUE_SETTLE_MS / 1000
+    actual = ""
+    while True:
+        actual = field.input_value().strip()
+        try:
+            if abs(float(actual) - expected) <= VALUE_TOLERANCE:
+                return
+        except ValueError:
+            pass
+        if time.monotonic() >= deadline:
+            break
+        page.wait_for_timeout(100)
     try:
         actual_value = float(actual)
     except ValueError as exc:
         raise RuntimeError(f"{name} did not accept a numeric value (got {actual!r})") from exc
-    if abs(actual_value - expected) > VALUE_TOLERANCE:
-        raise RuntimeError(f"{name} holds {actual_value:g} but {expected:g} was expected")
+    raise RuntimeError(f"{name} holds {actual_value:g} but {expected:g} was expected")
 
 
-def _fill_portion_card(card: Any, portion: Portion) -> None:
+def _fill_portion_card(page: Page, card: Any, portion: Portion) -> None:
     numbers = card.locator(NUMBER_INPUT)
     available = numbers.count()
     if available < len(CARD_FIELDS):
@@ -410,7 +428,7 @@ def _fill_portion_card(card: Any, portion: Portion) -> None:
         by_label = card.get_by_label(label)
         target = by_label.first if by_label.count() else numbers.nth(position)
         target.fill(_format_value(values[key]))
-        _verify_number(target, values[key], f"{portion.category}.{key}")
+        _verify_number(page, target, values[key], f"{portion.category}.{key}")
 
 
 def _inside_portion_card(node: Any) -> bool:
@@ -420,8 +438,7 @@ def _inside_portion_card(node: Any) -> bool:
         return False
 
 
-def _verify_displayed_total(page: Page, total: int) -> None:
-    """Require the form itself to show the expected total outside the portion cards."""
+def _displayed_total_found(page: Page, total: int) -> bool:
     for pattern in _total_patterns(total):
         matches = page.get_by_text(pattern)
         for index in range(matches.count()):
@@ -434,7 +451,19 @@ def _verify_displayed_total(page: Page, total: int) -> None:
                 continue
             if _inside_portion_card(node):
                 continue
+            return True
+    return False
+
+
+def _verify_displayed_total(page: Page, total: int) -> None:
+    """Require the form itself to show the expected total outside the portion cards."""
+    deadline = time.monotonic() + TOTAL_SETTLE_MS / 1000
+    while True:
+        if _displayed_total_found(page, total):
             return
+        if time.monotonic() >= deadline:
+            break
+        page.wait_for_timeout(POLL_INTERVAL_MS)
     raise RuntimeError(
         f"The form does not display the expected total of {total} porsi; "
         "check the portion inputs before submitting"
@@ -453,7 +482,7 @@ def fill_form(page: Page, work_order: WorkOrder) -> None:
     cards = _ensure_cards(page, len(work_order.portions))
     for card, portion in zip(cards, work_order.portions):
         _choose_category(page, card, CATEGORY_LABELS[portion.category])
-        _fill_portion_card(card, portion)
+        _fill_portion_card(page, card, portion)
 
     _verify_displayed_total(page, work_order.total_portions)
 
@@ -490,46 +519,70 @@ def _detect_form_errors(page: Page) -> list[str]:
     return found
 
 
-def submit_form(page: Page, timeout_ms: int = SAVE_TIMEOUT_MS) -> tuple[str, int | None]:
+def _origin(url: str) -> str:
+    match = ORIGIN_PATTERN.match(url)
+    return match.group(1) if match else ""
+
+
+def submit_form(
+    page: Page, timeout_ms: int = SAVE_TIMEOUT_MS
+) -> tuple[str, int | None, str]:
     """Click Save and return once the server or the page confirms it.
 
-    Raises unless there is real evidence that the save was accepted: a mutating
-    response with a non-error status, or a navigation away from the create page.
+    Returns (final URL, HTTP status or None, evidence). Raises unless there is
+    real evidence that the save was accepted: a same-origin POST/PUT/PATCH
+    response without an error status, or a navigation away from the create page.
     """
     button = _save_button(page)
     url_before = page.url
+    origin = _origin(url_before)
     responses: list[tuple[int, str]] = []
 
     def record(response: Any) -> None:
         try:
-            if response.request.method.upper() in MUTATION_METHODS:
-                responses.append((response.status, response.url))
+            if response.request.method.upper() not in MUTATION_METHODS:
+                return
+            if origin and not response.url.startswith(origin):
+                return
+            responses.append((response.status, response.url))
         except PlaywrightError:
             pass
 
+    def failures() -> list[tuple[int, str]]:
+        return [item for item in responses if item[0] >= 400]
+
     page.on("response", record)
+    clicked_at = time.monotonic()
     try:
         button.click()
-        deadline = time.monotonic() + timeout_ms / 1000
+        deadline = clicked_at + timeout_ms / 1000
+        errors_check_at = clicked_at + SUBMIT_GRACE_MS / 1000
         while time.monotonic() < deadline:
+            if failures():
+                status, url = failures()[0]
+                raise RuntimeError(f"Save was rejected by the server (HTTP {status}): {url}")
             if responses:
-                status, url = responses[0]
-                if status >= 400:
+                # A save can be followed by other requests; let them settle
+                # before calling it a success.
+                page.wait_for_timeout(700)
+                if failures():
+                    status, url = failures()[0]
                     raise RuntimeError(f"Save was rejected by the server (HTTP {status}): {url}")
-                page.wait_for_timeout(600)
-                return page.url, status
-            errors = _detect_form_errors(page)
-            if errors:
-                raise RuntimeError("Save was rejected by the form: " + " | ".join(errors))
+                status, url = responses[-1]
+                return page.url, status, f"HTTP {status} from {url}"
+            if time.monotonic() >= errors_check_at:
+                errors = _detect_form_errors(page)
+                if errors:
+                    raise RuntimeError("Save was rejected by the form: " + " | ".join(errors))
             if page.url != url_before and "/cooking/new" not in page.url:
-                page.wait_for_timeout(600)
-                return page.url, None
+                page.wait_for_timeout(700)
+                return page.url, None, f"navigation to {page.url}"
             page.wait_for_timeout(POLL_INTERVAL_MS)
 
         errors = _detect_form_errors(page)
         detail = f" The form reported: {' | '.join(errors)}" if errors else ""
         raise RuntimeError(
-            "Save could not be confirmed: no server response and no navigation within "
+            "Save could not be confirmed: no same-origin response and no navigation within "
             f"{timeout_ms // 1000}s.{detail} Check the browser, then retry with --submit."
         )
     finally:
@@ -588,10 +641,9 @@ def run(args: argparse.Namespace) -> None:
                     input()
                 return
 
-            final_url, status = submit_form(page)
+            final_url, _, evidence = submit_form(page)
             submitted = screenshot.with_name(f"{screenshot.stem}-submitted{screenshot.suffix}")
             page.screenshot(path=str(submitted), full_page=True)
-            evidence = f"HTTP {status}" if status is not None else "navigation"
             print(f"Save accepted ({evidence}). URL after save: {final_url}")
             print(f"Screenshot after save: {submitted}")
             if not args.headless:
@@ -621,6 +673,9 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         run(args)
+    except PlaywrightError as exc:
+        print(f"ERROR: POP SIPGN browser could not be opened: {exc}", file=sys.stderr)
+        return 1
     except (ValueError, RuntimeError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1

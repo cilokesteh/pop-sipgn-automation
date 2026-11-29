@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from pop_sipgn_input import _format_value, _total_patterns, load_work_order
+from pop_sipgn_input import _format_value, _origin, _total_patterns, load_work_order
 
 
 class WorkOrderTests(unittest.TestCase):
@@ -190,6 +190,17 @@ class TotalPatternTests(unittest.TestCase):
         self.assertFalse(self.matches(2000, "12.000 porsi"))
         self.assertFalse(self.matches(2000, "20000 porsi"))
         self.assertFalse(self.matches(200, "1200 porsi"))
+
+
+class OriginTests(unittest.TestCase):
+    def test_extracts_the_origin_from_an_absolute_url(self):
+        self.assertEqual(
+            _origin("https://pop-sipgn.bgn.go.id/cooking/new"),
+            "https://pop-sipgn.bgn.go.id",
+        )
+
+    def test_relative_url_has_no_origin(self):
+        self.assertEqual(_origin("/cooking/new"), "")
 
 
 if __name__ == "__main__":

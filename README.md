@@ -51,10 +51,12 @@ After reviewing the data, explicitly submit it:
 ```
 
 `--submit` only reports success when there is evidence that the save was accepted: a
-POST/PUT/PATCH response without an error status, or a navigation away from the create
-page. If neither happens within 30 seconds, or the form shows a validation message, the
-script exits with code 1 instead of claiming success, and keeps a screenshot at
-`artifacts/preview-submitted.png` once a save was accepted.
+same-origin POST/PUT/PATCH response without an error status, or a navigation away from the
+create page. The response URL is printed as the evidence, so the operator can see what the
+server accepted. Validation messages are only read after a 1.5 s grace period, so a slow
+request is not mistaken for a rejection. If there is no evidence within 30 seconds, or the
+form reports a problem, the script exits with code 1 instead of claiming success. A
+screenshot is kept at `artifacts/preview-submitted.png` once a save was accepted.
 
 Exit code `0` means the script completed; exit code `1` means it stopped with an
 `ERROR:` line explaining what to fix.
@@ -115,3 +117,8 @@ The JSON validator and the form-total matcher are covered by tests. Live form ex
 requires an authorized SIPGN account with the appropriate POP role. Because the government
 application can change its markup, selectors may require maintenance after UI updates; when
 that happens the script stops with an explicit message instead of filling the wrong field.
+
+Known limitation: the number of portion cards the form shows must match the number of
+categories in the JSON. If the form renders every category up front, either list those
+categories in the JSON or remove the unused cards in the browser first. While the counts
+differ the script refuses to continue, rather than leaving empty cards in a saved work order.
